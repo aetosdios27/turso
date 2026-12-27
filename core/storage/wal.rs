@@ -6259,6 +6259,9 @@ fn read_validated_wal_header_from_file(
     if calc != (header.checksum_1, header.checksum_2) {
         return Ok(None);
     }
+    if header.file_format != sqlite3_ondisk::WAL_MAX_VERSION {
+        return Ok(None);
+    }
     Ok(Some(header))
 }
 

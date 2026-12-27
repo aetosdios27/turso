@@ -407,6 +407,7 @@ pub const WAL_FRAME_HEADER_SIZE: usize = 24;
 // counterpart is just the same number with LSB set to 1.
 pub const WAL_MAGIC_LE: u32 = 0x377f0682;
 pub const WAL_MAGIC_BE: u32 = 0x377f0683;
+pub(super) const WAL_MAX_VERSION: u32 = 3007000;
 
 /// The Write-Ahead Log (WAL) header.
 /// The first 32 bytes of a WAL file comprise the WAL header.
@@ -452,7 +453,7 @@ impl WalHeader {
         };
         WalHeader {
             magic,
-            file_format: 3007000,
+            file_format: WAL_MAX_VERSION,
             page_size: 0, // Signifies WAL header that is not persistent on disk yet.
             checkpoint_seq: 0, // TODO implement sequence number
             salt_1: 0,
@@ -1817,60 +1818,68 @@ impl StreamingWalReader {
             });
         }
 
-        let (page_sz, c1, c2, use_native, ok) = {
-            let mut h = self.header.lock();
-            let s = buf.as_slice();
-            h.magic = u32::from_be_bytes(s[0..4].try_into().unwrap());
-            h.file_format = u32::from_be_bytes(s[4..8].try_into().unwrap());
-            h.page_size = u32::from_be_bytes(s[8..12].try_into().unwrap());
-            h.checkpoint_seq = u32::from_be_bytes(s[12..16].try_into().unwrap());
-            h.salt_1 = u32::from_be_bytes(s[16..20].try_into().unwrap());
-            h.salt_2 = u32::from_be_bytes(s[20..24].try_into().unwrap());
-            h.checksum_1 = u32::from_be_bytes(s[24..28].try_into().unwrap());
-            h.checksum_2 = u32::from_be_bytes(s[28..32].try_into().unwrap());
-            tracing::debug!("WAL header: {:?}", *h);
-
-            let use_native = cfg!(target_endian = "big") == ((h.magic & 1) != 0);
-            let calc = checksum_wal(&s[0..24], &h, (0, 0), use_native);
-            (
-                h.page_size,
-                h.checksum_1,
-                h.checksum_2,
-                use_native,
-                calc == (h.checksum_1, h.checksum_2),
-            )
+        let s = buf.as_slice();
+        let parsed = WalHeader {
+            magic: u32::from_be_bytes(s[0..4].try_into().unwrap()),
+            file_format: u32::from_be_bytes(s[4..8].try_into().unwrap()),
+            page_size: u32::from_be_bytes(s[8..12].try_into().unwrap()),
+            checkpoint_seq: u32::from_be_bytes(s[12..16].try_into().unwrap()),
+            salt_1: u32::from_be_bytes(s[16..20].try_into().unwrap()),
+            salt_2: u32::from_be_bytes(s[20..24].try_into().unwrap()),
+            checksum_1: u32::from_be_bytes(s[24..28].try_into().unwrap()),
+            checksum_2: u32::from_be_bytes(s[28..32].try_into().unwrap()),
         };
+        tracing::debug!("WAL header: {:?}", parsed);
+
+        let magic_ok = matches!(parsed.magic, WAL_MAGIC_LE | WAL_MAGIC_BE);
+        let page_size_ok = PageSize::new(parsed.page_size).is_some();
+        let use_native = cfg!(target_endian = "big") == ((parsed.magic & 1) != 0);
+        let checksum_ok = magic_ok
+            && page_size_ok
+            && checksum_wal(&s[0..24], &parsed, (0, 0), use_native)
+                == (parsed.checksum_1, parsed.checksum_2);
         #[cfg(debug_assertions)]
-        {
-            let header = self.header.lock();
-            tracing::debug!(
-                "WAL_SCAN header page_size={} checkpoint_seq={} salts=({}, {}) checksum=({}, {}) use_native={} valid={}",
-                page_sz,
-                header.checkpoint_seq,
-                header.salt_1,
-                header.salt_2,
-                c1,
-                c2,
-                use_native,
-                ok
-            );
-        }
-        if PageSize::new(page_sz).is_none() || !ok {
+        tracing::debug!(
+            "WAL_SCAN header magic={:#x} file_format={} page_size={} checkpoint_seq={} salts=({}, {}) checksum=({}, {}) use_native={} valid={}",
+            parsed.magic,
+            parsed.file_format,
+            parsed.page_size,
+            parsed.checkpoint_seq,
+            parsed.salt_1,
+            parsed.salt_2,
+            parsed.checksum_1,
+            parsed.checksum_2,
+            use_native,
+            checksum_ok
+        );
+        // Match SQLite's walIndexRecover: ignore the WAL when the magic number,
+        // page size, or header checksum is invalid.
+        if !checksum_ok {
             *self.header.lock() = WalHeader::default();
             self.finalize_loading();
             return None;
         }
+        // Only after the header is verified as a real WAL header, refuse an
+        // unknown format version (SQLITE_CANTOPEN) so we do not misread or
+        // overwrite a newer format.
+        if parsed.file_format != WAL_MAX_VERSION {
+            return Some(CompletionError::UnsupportedWalFormat {
+                version: parsed.file_format,
+            });
+        }
+        *self.header.lock() = parsed;
         {
             let mut st = self.state.write();
-            st.page_size = page_sz as usize;
+            st.page_size = parsed.page_size as usize;
             st.use_native_endian = use_native;
-            st.cumulative_checksum = (c1, c2);
-            st.last_valid_checksum = (c1, c2);
+            st.cumulative_checksum = (parsed.checksum_1, parsed.checksum_2);
+            st.last_valid_checksum = (parsed.checksum_1, parsed.checksum_2);
             st.header_valid = true;
         }
         self.off_atomic
             .store(WAL_HEADER_SIZE as u64, Ordering::Release);
-        self.page_atomic.store(page_sz as u64, Ordering::Release);
+        self.page_atomic
+            .store(parsed.page_size as u64, Ordering::Release);
         None
     }
 
@@ -2781,6 +2790,106 @@ mod tests {
             Some(&[1u64][..])
         );
         assert!(frame_cache.get(&2).is_none());
+    }
+
+    #[test]
+    fn streaming_reader_validates_magic_and_file_format() {
+        fn build_wal_with_header(
+            magic: u32,
+            file_format: u32,
+            corrupt_checksum: bool,
+        ) -> crate::Result<Arc<RwLock<WalFileShared>>> {
+            let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+            let file = io
+                .open_file("wal-header-validation", crate::OpenFlags::Create, false)
+                .unwrap();
+            let page_size: usize = 1024;
+            let buffer_pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+            buffer_pool.finalize_with_page_size(page_size).unwrap();
+
+            let mut hdr_bytes = [0u8; WAL_HEADER_SIZE];
+            hdr_bytes[0..4].copy_from_slice(&magic.to_be_bytes());
+            hdr_bytes[4..8].copy_from_slice(&file_format.to_be_bytes());
+            hdr_bytes[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+            hdr_bytes[16..20].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+            hdr_bytes[20..24].copy_from_slice(&0x9abc_def0u32.to_be_bytes());
+
+            let mut wal_header = WalHeader {
+                magic,
+                file_format,
+                page_size: page_size as u32,
+                checkpoint_seq: 0,
+                salt_1: 0x1234_5678,
+                salt_2: 0x9abc_def0,
+                checksum_1: 0,
+                checksum_2: 0,
+            };
+            let use_native = cfg!(target_endian = "big") == ((magic & 1) != 0);
+            let (c1, c2) = checksum_wal(&hdr_bytes[..24], &wal_header, (0, 0), use_native);
+            wal_header.checksum_1 = if corrupt_checksum { c1 ^ 1 } else { c1 };
+            wal_header.checksum_2 = c2;
+            io.wait_for_completion(
+                begin_write_wal_header(file.as_ref(), &wal_header, None).unwrap(),
+            )
+            .unwrap();
+
+            let page = vec![0xAB; page_size];
+            let (_, frame) = prepare_wal_frame(
+                &buffer_pool,
+                &wal_header,
+                (wal_header.checksum_1, wal_header.checksum_2),
+                wal_header.page_size,
+                1,
+                1,
+                &page,
+            );
+            let frame_clone = frame.clone();
+            let c = file
+                .pwrite(
+                    WAL_HEADER_SIZE as u64,
+                    frame,
+                    Completion::new_write(move |_| {
+                        let _keep = frame_clone.clone();
+                    }),
+                )
+                .unwrap();
+            io.wait_for_completion(c).unwrap();
+
+            build_shared_wal(&file, &io)
+        }
+
+        // Valid LE and BE headers recover the committed frame.
+        for magic in [WAL_MAGIC_LE, WAL_MAGIC_BE] {
+            let shared = build_wal_with_header(magic, WAL_MAX_VERSION, false).unwrap();
+            let guard = shared.read();
+            assert_eq!(guard.metadata.max_frame.load(Ordering::Acquire), 1);
+            assert!(guard.metadata.initialized.load(Ordering::Acquire));
+        }
+
+        // Unknown magic number is ignored even when checksums match.
+        let shared = build_wal_with_header(0x1234_5678, WAL_MAX_VERSION, false).unwrap();
+        let guard = shared.read();
+        assert_eq!(guard.metadata.max_frame.load(Ordering::Acquire), 0);
+        assert!(!guard.metadata.initialized.load(Ordering::Acquire));
+
+        // Unknown format version with valid magic and checksum fails with UnsupportedWalFormat.
+        let err = build_wal_with_header(WAL_MAGIC_LE, WAL_MAX_VERSION + 1, false).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::LimboError::CompletionError(CompletionError::UnsupportedWalFormat {
+                    version
+                }) if version == WAL_MAX_VERSION + 1
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(err.sqlite_result_code(), 14);
+
+        // Unknown format version with a bad checksum is ignored rather than refused.
+        let shared = build_wal_with_header(WAL_MAGIC_LE, WAL_MAX_VERSION + 1, true).unwrap();
+        let guard = shared.read();
+        assert_eq!(guard.metadata.max_frame.load(Ordering::Acquire), 0);
+        assert!(!guard.metadata.initialized.load(Ordering::Acquire));
     }
 
     #[quickcheck_macros::quickcheck]

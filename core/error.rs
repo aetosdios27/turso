@@ -489,7 +489,9 @@ impl LimboError {
             Self::Interrupt => 9,
             Self::Corrupt(_) => 11,
             Self::DatabaseFull | Self::SequenceExhausted(_) => 13,
-            Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
+            Self::CompletionError(
+                CompletionError::IOError(_, "open") | CompletionError::UnsupportedWalFormat { .. },
+            ) => 14,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,
             Self::DatatypeMismatch => 20,
@@ -627,6 +629,8 @@ pub enum CompletionError {
         expected: u64,
         actual: u64,
     },
+    #[error("unable to open database file: unsupported WAL format version {version}")]
+    UnsupportedWalFormat { version: u32 },
     #[error("tursodb not compiled with checksum feature")]
     ChecksumNotEnabled,
 }
